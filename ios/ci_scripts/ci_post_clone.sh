@@ -23,6 +23,31 @@ log() { echo "[depot] $*"; }
 
 REPO="${CI_PRIMARY_REPOSITORY_PATH:-$(cd "$(dirname "$0")/.." && pwd)}"
 
+# --- 0. CocoaPods ------------------------------------------------------------------------
+# Xcode Cloud clones the repo but never runs `pod install`, and Pods/ isn't committed, so the
+# archive fails with "Unable to load contents of file list: '/Target Support Files/Pods-…'".
+# This runs for every build (Depot or not), before anything that might exit early.
+PODFILE_DIR=$(find "$REPO" -maxdepth 3 -name Podfile -not -path "*/Pods/*" -exec dirname {} \; | head -n 1)
+if [ -n "$PODFILE_DIR" ]; then
+  REL="${PODFILE_DIR#"$REPO"}"; REL="${REL#/}"
+  log "Installing CocoaPods dependencies in ${REL:-the repo root}"
+  export HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1
+  cd "$PODFILE_DIR"
+  if [ -f Gemfile ] && grep -q cocoapods Gemfile; then
+    # The repo pins its CocoaPods version: use it.
+    gem install bundler --no-document --user-install >/dev/null
+    PATH="$(ruby -e 'print Gem.user_dir')/bin:$PATH"
+    bundle config set --local path vendor/bundle
+    bundle install
+    bundle exec pod install
+  else
+    command -v pod >/dev/null || brew install cocoapods
+    pod install
+  fi
+  cd - >/dev/null
+  log "CocoaPods done."
+fi
+
 # --- Find the app project ---------------------------------------------------------------
 if [ -n "${DEPOT_XCODEPROJ:-}" ]; then
   PROJ="$REPO/$DEPOT_XCODEPROJ"
