@@ -66,7 +66,13 @@ if [ -f "$REPO/package.json" ]; then
   elif [ -f pnpm-lock.yaml ]; then
     corepack enable && pnpm install --frozen-lockfile
   elif [ -f package-lock.json ]; then
-    npm ci
+    # npm ci refuses when package-lock.json doesn't match package.json (e.g. a package was
+    # added without committing the lock file). Fall back so the build still runs, but say so.
+    if ! npm ci --no-audit --no-fund; then
+      log "WARNING: package-lock.json is out of sync with package.json. Run 'npm install' and commit"
+      log "         package-lock.json in the app repo. Falling back to 'npm install' for this build."
+      npm install --no-audit --no-fund
+    fi
   else
     npm install
   fi
