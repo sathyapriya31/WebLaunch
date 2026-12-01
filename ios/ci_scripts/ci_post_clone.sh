@@ -1,0 +1,110 @@
+#!/bin/sh
+# REACH Depot — runs in Xcode Cloud right after the repo is cloned, before the build.
+#
+# Install: copy this folder to the iOS repo as `ci_scripts/`, next to the .xcodeproj
+# (or .xcworkspace), then:  chmod +x ci_scripts/*.sh  &&  git add ci_scripts  &&  commit + push
+#
+# Each Xcode Cloud workflow needs two environment variables (Workflow → Environment):
+#   DEPOT_URL       https://your-depot-domain   (plain; must be reachable from the internet)
+#   DEPOT_CI_TOKEN  same value as DEPOT_CI_TOKEN in Depot's env   (mark as Secret)
+# Optional:
+#   DEPOT_XCODEPROJ path to the app's .xcodeproj, relative to the repo root, if the repo has
+#                   more than one and the first one found is the wrong one.
+#
+# What it does:
+#   1. Asks Depot for this run's settings ($CI_BUILD_ID is the run id Depot started).
+#   2. If a version was typed in Depot's build form, sets it as the app's version.
+#   3. Tells Depot which version is being built, so the releases page shows it.
+# Builds started outside Depot (from Xcode, or a webhook) skip steps 1–2 and still build.
+
+set -eu
+
+log() { echo "[depot] $*"; }
+
+REPO="${CI_PRIMARY_REPOSITORY_PATH:-$(cd "$(dirname "$0")/.." && pwd)}"
+
+# --- Find the app project ---------------------------------------------------------------
+if [ -n "${DEPOT_XCODEPROJ:-}" ]; then
+  PROJ="$REPO/$DEPOT_XCODEPROJ"
+else
+  PROJ=$(find "$REPO" -maxdepth 3 -name "*.xcodeproj" \
+           -not -path "*/Pods/*" -not -path "*/Carthage/*" -not -path "*/SourcePackages/*" \
+         | head -n 1)
+fi
+PBXPROJ="$PROJ/project.pbxproj"
+if [ ! -f "$PBXPROJ" ]; then
+  log "No .xcodeproj found under $REPO (set DEPOT_XCODEPROJ). Skipping Depot steps."
+  exit 0
+fi
+log "Project: ${PROJ#"$REPO"/}"
+
+# Info.plist files that hard-code the version instead of using $(MARKETING_VERSION).
+literal_plists() {
+  find "$REPO" -name "Info.plist" \
+    -not -path "*/Pods/*" -not -path "*/Carthage/*" -not -path "*/SourcePackages/*" \
+    -not -path "*/.build/*" -not -path "*/build/*" | while read -r plist; do
+    v=$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$plist" 2>/dev/null || true)
+    case "$v" in "" | *'$('*) ;; *) echo "$plist" ;; esac
+  done
+}
+
+current_version() {
+  v=$(grep -m 1 -E 'MARKETING_VERSION = ' "$PBXPROJ" | sed -E 's/.*MARKETING_VERSION = "?([^";]*)"?;.*/\1/')
+  if [ -z "$v" ]; then
+    p=$(literal_plists | head -n 1)
+    [ -n "$p" ] && v=$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$p")
+  fi
+  echo "$v"
+}
+
+# --- 1. Ask Depot for this run's settings -----------------------------------------------
+if [ -z "${DEPOT_URL:-}" ] || [ -z "${DEPOT_CI_TOKEN:-}" ] || [ -z "${CI_BUILD_ID:-}" ]; then
+  log "DEPOT_URL / DEPOT_CI_TOKEN / CI_BUILD_ID not set. Building without Depot."
+  exit 0
+fi
+
+ENDPOINT="${DEPOT_URL%/}/api/ci/builds/$CI_BUILD_ID"
+SETTINGS=$(mktemp)
+STATUS=$(curl -sS --max-time 20 --retry 2 -o "$SETTINGS" -w "%{http_code}" \
+  -H "Authorization: Bearer $DEPOT_CI_TOKEN" "$ENDPOINT" || echo "000")
+
+case "$STATUS" in
+  200) ;;
+  404) log "Run $CI_BUILD_ID wasn't started from Depot. Building without Depot."; exit 0 ;;
+  401) log "Depot rejected DEPOT_CI_TOKEN. It must match DEPOT_CI_TOKEN in Depot's env."; exit 1 ;;
+  *)   log "Couldn't reach Depot at $DEPOT_URL (HTTP $STATUS). Building without Depot settings."; exit 0 ;;
+esac
+
+setting() { grep -m 1 "^$1=" "$SETTINGS" | cut -d= -f2-; }
+OVERRIDE=$(setting version_override)
+WANTED=$(setting version)
+log "Depot build $(setting build_id): $(setting export_method) · $(setting server) · $(setting channel)"
+
+# --- 2. Apply the version override ------------------------------------------------------
+if [ "$OVERRIDE" = "true" ] && [ -n "$WANTED" ]; then
+  log "Setting app version to $WANTED (from Depot's build form)"
+  # Every target (app + extensions) must share the version, or App Store Connect rejects it.
+  sed -i '' -E "s/MARKETING_VERSION = [^;]*;/MARKETING_VERSION = $WANTED;/g" "$PBXPROJ"
+  literal_plists | while read -r plist; do
+    /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $WANTED" "$plist"
+    log "  updated ${plist#"$REPO"/}"
+  done
+  if [ "$(current_version)" != "$WANTED" ]; then
+    log "Couldn't set the version to $WANTED. Failing so the build isn't published with the wrong version."
+    exit 1
+  fi
+fi
+
+# --- 3. Report the version being built --------------------------------------------------
+VERSION=$(current_version)
+if [ -n "$VERSION" ]; then
+  log "Building version $VERSION (build number $CI_BUILD_NUMBER)"
+  curl -sS --max-time 20 --retry 2 -o /dev/null -X PATCH \
+    -H "Authorization: Bearer $DEPOT_CI_TOKEN" -H "Content-Type: application/json" \
+    -d "{\"version\":\"$VERSION\"}" "$ENDPOINT" \
+    || log "Couldn't report the version to Depot (the build continues)."
+else
+  log "Couldn't read the app version from the project; Depot will show the build number only."
+fi
+
+rm -f "$SETTINGS"
